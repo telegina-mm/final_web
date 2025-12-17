@@ -11,7 +11,6 @@ class Comment(BaseModel):
     createdAt: datetime
     updatedAt: datetime
 
-
 class CommentCreate(BaseModel):
     content: str = Field(min_length=1, description="Content must not be empty")
     postId: int

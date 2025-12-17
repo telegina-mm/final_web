@@ -1,0 +1,1412 @@
+═══════════════════════════════════════════════════════════════════════════════
+  ОТЧЕТ О ПРОЕКТЕ: ПЛАТФОРМА ДЛЯ ВЕДЕНИЯ БЛОГА
+═══════════════════════════════════════════════════════════════════════════════
+
+ОПИСАНИЕ ПРОЕКТА:
+  Полнофункциональная платформа для ведения блога с системой ролей (user/admin),
+  созданием постов, комментариев, оценок и избранного. Проект состоит из:
+  - Backend: FastAPI (Python)
+  - Frontend: React + TypeScript + Vite
+  - База данных: PostgreSQL
+  - Кэширование: Redis
+  - Контейнеризация: Docker Compose
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 1: НАСТРОЙКА ИНФРАСТРУКТУРЫ И DOCKER
+═══════════════════════════════════════════════════════════════════════════════
+
+1.1. docker-compose.yml - Оркестрация всех сервисов
+───────────────────────────────────────────────────────────────────────────────
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: blogdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  backend:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/blogdb
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: your-secret-key-change-in-production
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - VITE_API_URL=http://backend:8000
+      - NODE_ENV=development
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Определяет 4 сервиса (база данных, Redis, бэкенд, фронтенд),
+  их зависимости, переменные окружения и порты. Использует healthcheck
+  для ожидания готовности базы данных перед запуском бэкенда.
+
+1.2. Dockerfile (Backend) - Образ для Python приложения
+───────────────────────────────────────────────────────────────────────────────
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+COPY start.sh /start.sh
+RUN chmod +x /start.sh
+
+CMD ["/start.sh"]
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Создает образ на базе Python 3.11, устанавливает зависимости
+  из requirements.txt, копирует код и запускает через start.sh.
+
+1.3. frontend/Dockerfile - Образ для React приложения
+───────────────────────────────────────────────────────────────────────────────
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY package.json ./
+RUN npm install
+
+COPY . .
+
+EXPOSE 3000
+
+CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Создает образ на базе Node.js 18, устанавливает зависимости
+  и запускает dev-сервер Vite на порту 3000.
+
+1.4. start.sh - Скрипт запуска бэкенда
+───────────────────────────────────────────────────────────────────────────────
+#!/bin/bash
+
+echo "Waiting for database to be ready..."
+sleep 5
+
+echo "Applying database migrations..."
+alembic upgrade head
+
+echo "Starting application..."
+exec uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Ждет готовности БД, применяет миграции Alembic и запускает
+  Uvicorn сервер для FastAPI приложения.
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 2: BACKEND - БАЗА ДАННЫХ И МОДЕЛИ
+═══════════════════════════════════════════════════════════════════════════════
+
+2.1. app/database/models.py - SQLAlchemy модели
+───────────────────────────────────────────────────────────────────────────────
+from datetime import datetime
+from sqlalchemy import (
+    Boolean, CheckConstraint, Column, DateTime, ForeignKey,
+    Integer, String, Table, Text, UniqueConstraint,
+)
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+from app.database.base import Base
+
+# Связующая таблица для many-to-many связи постов и категорий
+post_categories = Table(
+    "post_categories",
+    Base.metadata,
+    Column("post_id", Integer, ForeignKey("posts.id", ondelete="CASCADE"), primary_key=True),
+    Column("category_id", Integer, ForeignKey("categories.id", ondelete="CASCADE"), primary_key=True),
+)
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(50), unique=True, nullable=False, index=True)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    role = Column(String(20), default="user", nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    
+    posts = relationship("Post", back_populates="author", cascade="all, delete-orphan")
+    comments = relationship("Comment", back_populates="author", cascade="all, delete-orphan")
+    favorites = relationship("Favorite", back_populates="user", cascade="all, delete-orphan")
+    subscriptions = relationship("Subscription", foreign_keys="Subscription.subscriber_id", 
+                                back_populates="subscriber", cascade="all, delete-orphan")
+    ratings = relationship("Rating", back_populates="user", cascade="all, delete-orphan")
+
+class Category(Base):
+    __tablename__ = "categories"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(50), unique=True, nullable=False)
+    description = Column(Text)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+class Post(Base):
+    __tablename__ = "posts"
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(200), nullable=False)
+    content = Column(Text, nullable=False)
+    author_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    
+    author = relationship("User", back_populates="posts")
+    categories = relationship("Category", secondary=post_categories, backref="posts")
+    comments = relationship("Comment", back_populates="post", cascade="all, delete-orphan")
+    favorites = relationship("Favorite", back_populates="post", cascade="all, delete-orphan")
+    ratings = relationship("Rating", back_populates="post", cascade="all, delete-orphan")
+
+class Favorite(Base):
+    __tablename__ = "favorites"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    post_id = Column(Integer, ForeignKey("posts.id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    
+    user = relationship("User", back_populates="favorites")
+    post = relationship("Post", back_populates="favorites")
+    __table_args__ = (UniqueConstraint("user_id", "post_id", name="unique_user_post_favorite"),)
+
+class Comment(Base):
+    __tablename__ = "comments"
+    id = Column(Integer, primary_key=True, index=True)
+    content = Column(Text, nullable=False)
+    author_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    post_id = Column(Integer, ForeignKey("posts.id", ondelete="CASCADE"), nullable=False, index=True)
+    parent_comment_id = Column(Integer, ForeignKey("comments.id", ondelete="CASCADE"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    
+    author = relationship("User", back_populates="comments")
+    post = relationship("Post", back_populates="comments")
+    parent = relationship("Comment", remote_side=[id], backref="replies")
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+    id = Column(Integer, primary_key=True, index=True)
+    subscriber_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    target_user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    
+    subscriber = relationship("User", foreign_keys=[subscriber_id], back_populates="subscriptions")
+    target_user = relationship("User", foreign_keys=[target_user_id])
+    __table_args__ = (
+        UniqueConstraint("subscriber_id", "target_user_id", name="unique_subscription"),
+        CheckConstraint("subscriber_id != target_user_id", name="no_self_subscription"),
+    )
+
+class Rating(Base):
+    __tablename__ = "ratings"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    post_id = Column(Integer, ForeignKey("posts.id", ondelete="CASCADE"), nullable=False, index=True)
+    value = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    
+    user = relationship("User", back_populates="ratings")
+    post = relationship("Post", back_populates="ratings")
+    __table_args__ = (UniqueConstraint("user_id", "post_id", name="unique_user_post_rating"),)
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Определяет 7 основных моделей данных:
+  - User: пользователи с ролями (user/admin)
+  - Category: категории постов
+  - Post: посты блога
+  - Comment: комментарии к постам (с поддержкой вложенности)
+  - Favorite: избранные посты пользователей
+  - Rating: оценки постов
+  - Subscription: подписки пользователей друг на друга
+  Все модели используют каскадное удаление и индексы для оптимизации.
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 3: BACKEND - ЯДРО ПРИЛОЖЕНИЯ
+═══════════════════════════════════════════════════════════════════════════════
+
+3.1. app/core/config.py - Настройки приложения
+───────────────────────────────────────────────────────────────────────────────
+from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    database_url: str = "postgresql://postgres:postgres@localhost:5432/blogdb"
+    redis_url: str = "redis://localhost:6379/0"
+    secret_key: str = "your-secret-key-change-in-production"
+    algorithm: str = "HS256"
+    access_token_expire_minutes: int = 30
+
+    class Config:
+        env_file = ".env"
+
+settings = Settings()
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Использует Pydantic Settings для управления конфигурацией.
+  Поддерживает загрузку из .env файла.
+
+3.2. app/core/security.py - Безопасность (упрощенная для лабораторной работы)
+───────────────────────────────────────────────────────────────────────────────
+from datetime import datetime, timedelta
+from typing import Any
+from jose import JWTError, jwt
+from app.core.config import settings
+
+def verify_password(plain_password: str, stored_password: str) -> bool:
+    # Простая проверка пароля без хеширования (для лабораторной работы)
+    return plain_password == stored_password
+
+def get_password_hash(password: str) -> str:
+    # Просто возвращаем пароль как есть (без хеширования для лабораторной работы)
+    return password
+
+def create_access_token(data: dict[str, Any], expires_delta: timedelta | None = None) -> str:
+    # Простой токен - просто возвращаем user_id как строку (для лабораторной работы)
+    user_id = data.get("sub")
+    if user_id:
+        return str(user_id)
+    return "1"  # Fallback
+
+def decode_access_token(token: str) -> dict[str, Any] | None:
+    # Простая декодировка - просто возвращаем user_id из токена (для лабораторной работы)
+    try:
+        user_id = int(token)
+        return {"sub": user_id}
+    except (ValueError, TypeError):
+        return None
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Упрощенная система безопасности для лабораторной работы:
+  - Пароли хранятся в открытом виде (без хеширования)
+  - Токены представляют собой просто user_id в виде строки
+  В продакшене необходимо использовать bcrypt и полноценные JWT токены.
+
+3.3. app/core/dependencies.py - FastAPI зависимости
+───────────────────────────────────────────────────────────────────────────────
+from fastapi import Depends, HTTPException, Header, status
+from typing import Optional
+from sqlalchemy.orm import Session
+from app.database.base import get_db
+from app.database.models import User
+
+async def get_current_user(
+    x_user_id: Optional[int] = Header(None, alias="X-User-Id"),
+    db: Session = Depends(get_db),
+) -> User:
+    # Простая проверка по user_id из заголовка (для лабораторной работы)
+    if x_user_id is None:
+        # Если заголовка нет, берем первого пользователя (для простоты)
+        user = db.query(User).first()
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found. Please register first.",
+            )
+        return user
+    
+    user = db.query(User).filter(User.id == x_user_id).first()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found",
+        )
+    return user
+
+async def get_current_admin_user(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not enough permissions",
+        )
+    return current_user
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Определяет зависимости FastAPI для аутентификации:
+  - get_current_user: получает пользователя из заголовка X-User-Id
+  - get_current_admin_user: проверяет, что пользователь имеет роль admin
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 4: BACKEND - СЕРВИСЫ (БИЗНЕС-ЛОГИКА)
+═══════════════════════════════════════════════════════════════════════════════
+
+4.1. app/services/user_service.py - Сервис пользователей
+───────────────────────────────────────────────────────────────────────────────
+from datetime import datetime, timedelta
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+from app.core.security import get_password_hash, verify_password, create_access_token
+from app.database.models import User, Subscription
+from app.models.user import UserCreate, UserUpdate, UserLogin, Token
+
+class UserService:
+    async def get_all_users(self, db: Session, skip: int = 0, limit: int = 100, 
+                           search: str | None = None) -> list[User]:
+        query = db.query(User)
+        if search:
+            query = query.filter(
+                or_(User.username.ilike(f"%{search}%"), User.email.ilike(f"%{search}%"))
+            )
+        return query.offset(skip).limit(limit).all()
+
+    async def get_user_by_id(self, db: Session, user_id: int) -> User | None:
+        return db.query(User).filter(User.id == user_id).first()
+
+    async def get_user_by_username(self, db: Session, username: str) -> User | None:
+        return db.query(User).filter(User.username == username).first()
+
+    async def get_user_by_email(self, db: Session, email: str) -> User | None:
+        return db.query(User).filter(User.email == email).first()
+
+    async def create_user(self, db: Session, user_data: UserCreate) -> User:
+        if await self.get_user_by_username(db, user_data.username):
+            raise ValueError("User with this username already exists")
+        if await self.get_user_by_email(db, user_data.email):
+            raise ValueError("User with this email already exists")
+
+        password_hash = get_password_hash(user_data.password)
+        user = User(
+            username=user_data.username,
+            email=user_data.email,
+            password_hash=password_hash,
+            role="user",
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        return user
+
+    async def update_user(self, db: Session, user_id: int, user_data: UserUpdate, 
+                         current_user: User) -> User | None:
+        user = await self.get_user_by_id(db, user_id)
+        if not user:
+            return None
+
+        if current_user.role != "admin" and current_user.id != user_id:
+            raise ValueError("You can only update your own profile")
+
+        if user_data.username and user_data.username != user.username:
+            if await self.get_user_by_username(db, user_data.username):
+                raise ValueError("User with this username already exists")
+            user.username = user_data.username
+
+        if user_data.email and user_data.email != user.email:
+            if await self.get_user_by_email(db, user_data.email):
+                raise ValueError("User with this email already exists")
+            user.email = user_data.email
+
+        if user_data.password:
+            user.password_hash = get_password_hash(user_data.password)
+
+        db.commit()
+        db.refresh(user)
+        return user
+
+    async def authenticate_user(self, db: Session, login_data: UserLogin) -> Token | None:
+        user = await self.get_user_by_username(db, login_data.username)
+        if not user:
+            return None
+
+        if not verify_password(login_data.password, user.password_hash):
+            return None
+
+        access_token_expires = timedelta(minutes=30)
+        access_token = create_access_token(
+            data={"sub": user.id, "username": user.username, "role": user.role},
+            expires_delta=access_token_expires,
+        )
+        return Token(access_token=access_token, token_type="bearer")
+
+    async def subscribe(self, db: Session, subscriber_id: int, target_user_id: int) -> bool:
+        if subscriber_id == target_user_id:
+            raise ValueError("Cannot subscribe to yourself")
+
+        existing = db.query(Subscription).filter(
+            Subscription.subscriber_id == subscriber_id,
+            Subscription.target_user_id == target_user_id,
+        ).first()
+        if existing:
+            return False
+
+        subscription = Subscription(
+            subscriber_id=subscriber_id, target_user_id=target_user_id
+        )
+        db.add(subscription)
+        db.commit()
+        return True
+
+    async def unsubscribe(self, db: Session, subscriber_id: int, target_user_id: int) -> bool:
+        subscription = db.query(Subscription).filter(
+            Subscription.subscriber_id == subscriber_id,
+            Subscription.target_user_id == target_user_id,
+        ).first()
+        if not subscription:
+            return False
+
+        db.delete(subscription)
+        db.commit()
+        return True
+
+user_service = UserService()
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Реализует бизнес-логику для работы с пользователями:
+  - CRUD операции
+  - Аутентификация
+  - Подписки/отписки
+  - Проверка прав доступа (только админ или владелец может редактировать)
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 5: BACKEND - API РОУТЫ
+═══════════════════════════════════════════════════════════════════════════════
+
+5.1. app/main.py - Главный файл FastAPI приложения
+───────────────────────────────────────────────────────────────────────────────
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from app.routes import admin, auth, comments, favorites, posts, ratings, users
+
+app = FastAPI(title="Blog API", version="1.0.0", redirect_slashes=False)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth.router)
+app.include_router(users.router)
+app.include_router(posts.router)
+app.include_router(comments.router)
+app.include_router(ratings.router)
+app.include_router(favorites.router)
+app.include_router(admin.router)
+
+@app.get("/")
+async def root():
+    return {"message": "Blog API is running. Go to /docs"}
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Создает FastAPI приложение, настраивает CORS для работы
+  с фронтендом, подключает все роутеры. redirect_slashes=False отключает
+  автоматические редиректы для URL с завершающим слэшем.
+
+5.2. app/routes/auth.py - Роуты аутентификации
+───────────────────────────────────────────────────────────────────────────────
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+from app.core.dependencies import get_db
+from app.models.user import UserLogin, Token, User, UserCreate
+from app.services.user_service import user_service
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+@router.post("/register", response_model=User, status_code=status.HTTP_201_CREATED)
+async def register(user_data: UserCreate, db: Session = Depends(get_db)):
+    try:
+        user = await user_service.create_user(db, user_data)
+        return User(
+            id=user.id,
+            username=user.username,
+            email=user.email,
+            role=user.role,
+            createdAt=user.created_at.isoformat(),
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)
+        ) from None
+
+@router.post("/login", response_model=Token)
+async def login(login_data: UserLogin, db: Session = Depends(get_db)):
+    token = await user_service.authenticate_user(db, login_data)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+        )
+    return token
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Обрабатывает регистрацию и вход пользователей.
+  POST /api/auth/register - создает нового пользователя
+  POST /api/auth/login - аутентифицирует пользователя и возвращает токен
+
+5.3. app/routes/posts.py - Роуты для постов (фрагмент)
+───────────────────────────────────────────────────────────────────────────────
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.orm import Session
+from app.core.cache import delete_cache_pattern, get_cache, set_cache
+from app.core.dependencies import get_current_user, get_db
+from app.database.models import User
+from app.models.post import Post as PostModel, PostCreate, PostUpdate
+from app.services.post_service import post_service
+
+router = APIRouter(prefix="/api/posts", tags=["posts"])
+
+@router.get("", response_model=list[PostModel])
+async def get_posts(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=100),
+    search: str | None = Query(None),
+    author_id: int | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    cache_key = f"posts:skip:{skip}:limit:{limit}:search:{search}:author:{author_id}"
+    cached = await get_cache(cache_key)
+    if cached:
+        return cached
+
+    posts = await post_service.get_all_posts(
+        db, skip=skip, limit=limit, search=search, author_id=author_id
+    )
+    result = [
+        PostModel(
+            id=p.id,
+            authorId=p.author_id,
+            title=p.title,
+            content=p.content,
+            createdAt=p.created_at,
+            updatedAt=p.updated_at,
+            averageRating=p.averageRating,
+            ratingCount=p.ratingCount,
+            favoriteCount=p.favoriteCount,
+            commentCount=p.commentCount,
+        )
+        for p in posts
+    ]
+    await set_cache(cache_key, result, expire=60)
+    return result
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Роуты для работы с постами включают:
+  - GET /api/posts - список постов с пагинацией и поиском
+  - GET /api/posts/{id} - получение конкретного поста
+  - POST /api/posts - создание поста
+  - PUT /api/posts/{id} - обновление поста (только автор или админ)
+  - DELETE /api/posts/{id} - удаление поста (только автор или админ)
+  Используется кэширование через Redis для оптимизации.
+
+5.4. app/routes/admin.py - Админ-панель API
+───────────────────────────────────────────────────────────────────────────────
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+from app.core.dependencies import get_db
+from app.database.models import User, Post, Comment, Rating, Favorite
+
+router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+@router.get("/users")
+async def get_all_users_with_passwords(db: Session = Depends(get_db)):
+    """Получить всех пользователей с паролями (для просмотра БД)"""
+    users = db.query(User).all()
+    return [
+        {
+            "id": u.id,
+            "username": u.username,
+            "email": u.email,
+            "password": u.password_hash,  # Пароль в открытом виде
+            "role": u.role,
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+            "updated_at": u.updated_at.isoformat() if u.updated_at else None,
+        }
+        for u in users
+    ]
+
+@router.put("/users/{user_id}/role")
+async def change_user_role(user_id: int, role: str, db: Session = Depends(get_db)):
+    """Изменить роль пользователя"""
+    if role not in ["user", "admin"]:
+        raise HTTPException(status_code=400, detail="Role must be 'user' or 'admin'")
+    
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    user.role = role
+    db.commit()
+    db.refresh(user)
+    
+    return {
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+        "message": f"Role changed to {role}",
+    }
+
+@router.get("/posts")
+async def get_all_posts(db: Session = Depends(get_db)):
+    """Получить все посты"""
+    posts = db.query(Post).all()
+    return [
+        {
+            "id": p.id,
+            "author_id": p.author_id,
+            "title": p.title,
+            "content": p.content[:200] + "..." if len(p.content) > 200 else p.content,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+            "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+        }
+        for p in posts
+    ]
+
+@router.get("/stats")
+async def get_stats(db: Session = Depends(get_db)):
+    """Получить статистику"""
+    users_count = db.query(User).count()
+    posts_count = db.query(Post).count()
+    comments_count = db.query(Comment).count()
+    ratings_count = db.query(Rating).count()
+    favorites_count = db.query(Favorite).count()
+    
+    return {
+        "users": users_count,
+        "posts": posts_count,
+        "comments": comments_count,
+        "ratings": ratings_count,
+        "favorites": favorites_count,
+    }
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: API для админ-панели, позволяет просматривать все данные БД
+  и изменять роли пользователей. Создано для лабораторной работы.
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 6: FRONTEND - НАСТРОЙКА И КОНФИГУРАЦИЯ
+═══════════════════════════════════════════════════════════════════════════════
+
+6.1. frontend/package.json - Зависимости фронтенда
+───────────────────────────────────────────────────────────────────────────────
+{
+  "name": "blog-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.20.0",
+    "axios": "^1.6.2",
+    "@tanstack/react-query": "^5.12.2"
+  },
+  "devDependencies": {
+    "@types/react": "^18.2.43",
+    "@types/react-dom": "^18.2.17",
+    "@vitejs/plugin-react": "^4.2.1",
+    "typescript": "^5.3.3",
+    "vite": "^5.0.8",
+    "vitest": "^1.0.4",
+    "@testing-library/react": "^14.1.2",
+    "@testing-library/jest-dom": "^6.1.5",
+    "@testing-library/user-event": "^14.5.1",
+    "jsdom": "^23.0.1"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "test": "vitest",
+    "test:coverage": "vitest --coverage"
+  }
+}
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Использует React 18, TypeScript, Vite как сборщик,
+  React Router для маршрутизации, Axios для HTTP запросов,
+  React Query для управления состоянием сервера.
+
+6.2. frontend/vite.config.ts - Конфигурация Vite
+───────────────────────────────────────────────────────────────────────────────
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    port: 3000,
+    host: '0.0.0.0',
+    proxy: {
+      '/api': {
+        target: process.env.VITE_API_URL || 'http://backend:8000',
+        changeOrigin: true,
+      },
+    },
+  },
+  test: {
+    globals: true,
+    environment: 'jsdom',
+    setupFiles: './src/test/setup.ts',
+  },
+})
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Настраивает Vite с прокси для API запросов к бэкенду,
+  позволяет работать с CORS через проксирование.
+
+6.3. frontend/src/main.tsx - Точка входа React приложения
+───────────────────────────────────────────────────────────────────────────────
+import React from 'react'
+import ReactDOM from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import App from './App'
+import './index.css'
+
+const queryClient = new QueryClient()
+
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <App />
+    </QueryClientProvider>
+  </React.StrictMode>,
+)
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Инициализирует React приложение, настраивает React Query
+  для управления серверным состоянием и кэшированием.
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 7: FRONTEND - API КЛИЕНТ И АУТЕНТИФИКАЦИЯ
+═══════════════════════════════════════════════════════════════════════════════
+
+7.1. frontend/src/api/client.ts - Axios клиент с интерцепторами
+───────────────────────────────────────────────────────────────────────────────
+import axios from 'axios'
+
+const api = axios.create({
+  baseURL: '/api',
+  headers: {
+    'Content-Type': 'application/json',
+  },
+})
+
+api.interceptors.request.use((config) => {
+  // Простая аутентификация через заголовок X-User-Id (для лабораторной работы)
+  const userStr = localStorage.getItem('user')
+  if (userStr) {
+    try {
+      const user = JSON.parse(userStr)
+      if (user.id) {
+        config.headers['X-User-Id'] = user.id.toString()
+      }
+    } catch (e) {
+      // Игнорируем ошибки парсинга
+    }
+  }
+  return config
+})
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    // Убираем автоматический редирект на логин при 401
+    // Просто возвращаем ошибку
+    return Promise.reject(error)
+  }
+)
+
+export default api
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Создает Axios инстанс с базовым URL /api.
+  Request interceptor автоматически добавляет заголовок X-User-Id
+  из localStorage для аутентификации.
+
+7.2. frontend/src/contexts/AuthContext.tsx - Контекст аутентификации
+───────────────────────────────────────────────────────────────────────────────
+import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react'
+import { authApi, User } from '../api/auth'
+import { usersApi } from '../api/users'
+
+interface AuthContextType {
+  user: User | null
+  login: (username: string, password: string) => Promise<void>
+  register: (username: string, email: string, password: string) => Promise<void>
+  logout: () => void
+  loading: boolean
+}
+
+const AuthContext = createContext<AuthContextType | undefined>(undefined)
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(null)
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    const token = localStorage.getItem('token')
+    const userStr = localStorage.getItem('user')
+    if (token && userStr) {
+      try {
+        setUser(JSON.parse(userStr))
+      } catch {
+        localStorage.removeItem('token')
+        localStorage.removeItem('user')
+      }
+    }
+    setLoading(false)
+  }, [])
+
+  const login = async (username: string, password: string) => {
+    const token = await authApi.login({ username, password })
+    localStorage.setItem('token', token.access_token)
+    const users = await usersApi.getAll({ search: username, limit: 1 })
+    const userData = users.find(u => u.username === username)
+    if (userData) {
+      localStorage.setItem('user', JSON.stringify(userData))
+      setUser(userData)
+    }
+  }
+
+  const register = async (username: string, email: string, password: string) => {
+    try {
+      const userData = await authApi.register({ username, email, password })
+      const token = await authApi.login({ username, password })
+      localStorage.setItem('token', token.access_token)
+      localStorage.setItem('user', JSON.stringify(userData))
+      setUser(userData)
+    } catch (error) {
+      console.error('Registration error:', error)
+      throw error
+    }
+  }
+
+  const logout = () => {
+    localStorage.removeItem('token')
+    localStorage.removeItem('user')
+    setUser(null)
+  }
+
+  return (
+    <AuthContext.Provider value={{ user, login, register, logout, loading }}>
+      {children}
+    </AuthContext.Provider>
+  )
+}
+
+export function useAuth() {
+  const context = useContext(AuthContext)
+  if (context === undefined) {
+    throw new Error('useAuth must be used within an AuthProvider')
+  }
+  return context
+}
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: React Context для управления состоянием аутентификации.
+  Хранит текущего пользователя, предоставляет методы login, register, logout.
+  Сохраняет данные в localStorage для сохранения сессии.
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 8: FRONTEND - КОМПОНЕНТЫ И СТРАНИЦЫ
+═══════════════════════════════════════════════════════════════════════════════
+
+8.1. frontend/src/App.tsx - Главный компонент с маршрутизацией
+───────────────────────────────────────────────────────────────────────────────
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { AuthProvider, useAuth } from './contexts/AuthContext'
+import Login from './pages/Login'
+import Register from './pages/Register'
+import Home from './pages/Home'
+import PostDetail from './pages/PostDetail'
+import CreatePost from './pages/CreatePost'
+import Profile from './pages/Profile'
+import Search from './pages/Search'
+import Admin from './pages/Admin'
+import Layout from './components/Layout'
+
+function ProtectedRoute({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth()
+  return user ? <>{children}</> : <Navigate to="/login" />
+}
+
+function AppRoutes() {
+  return (
+    <Routes>
+      <Route path="/login" element={<Login />} />
+      <Route path="/register" element={<Register />} />
+      <Route path="/" element={<Layout><Home /></Layout>} />
+      <Route path="/post/:id" element={<Layout><PostDetail /></Layout>} />
+      <Route path="/create" element={<ProtectedRoute><Layout><CreatePost /></Layout></ProtectedRoute>} />
+      <Route path="/profile" element={<ProtectedRoute><Layout><Profile /></Layout></ProtectedRoute>} />
+      <Route path="/search" element={<Layout><Search /></Layout>} />
+      <Route path="/admin" element={<Layout><Admin /></Layout>} />
+    </Routes>
+  )
+}
+
+function App() {
+  return (
+    <BrowserRouter>
+      <AuthProvider>
+        <AppRoutes />
+      </AuthProvider>
+    </BrowserRouter>
+  )
+}
+
+export default App
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Настраивает React Router с 8 маршрутами:
+  - /login, /register - публичные страницы
+  - / - главная страница (публичная)
+  - /post/:id - страница поста (публичная)
+  - /create, /profile - защищенные страницы (требуют авторизации)
+  - /search, /admin - публичные страницы
+
+8.2. frontend/src/components/Layout.tsx - Компонент макета
+───────────────────────────────────────────────────────────────────────────────
+import { Link, useNavigate } from 'react-router-dom'
+import { useAuth } from '../contexts/AuthContext'
+import './Layout.css'
+
+interface LayoutProps {
+  children: React.ReactNode
+}
+
+export default function Layout({ children }: LayoutProps) {
+  const { user, logout } = useAuth()
+  const navigate = useNavigate()
+
+  const handleLogout = () => {
+    logout()
+    navigate('/login')
+  }
+
+  return (
+    <div className="layout">
+      <header className="header">
+        <div className="container">
+          <div className="header-content">
+            <Link to="/" className="logo">Blog Platform</Link>
+            <nav className="nav">
+              <Link to="/">Главная</Link>
+              <Link to="/search">Поиск</Link>
+              <Link to="/admin">Админ-панель</Link>
+              {user ? (
+                <>
+                  <Link to="/create">Создать пост</Link>
+                  <Link to="/profile">Профиль</Link>
+                  <span className="username">
+                    {user.username}
+                    {user.role === 'admin' && <span className="role-badge admin-badge">ADMIN</span>}
+                    {user.role === 'user' && <span className="role-badge user-badge">USER</span>}
+                  </span>
+                  <button onClick={handleLogout} className="btn btn-secondary">Выйти</button>
+                </>
+              ) : (
+                <>
+                  <Link to="/login">Войти</Link>
+                  <Link to="/register">Регистрация</Link>
+                </>
+              )}
+            </nav>
+          </div>
+        </div>
+      </header>
+      <main className="main">
+        <div className="container">{children}</div>
+      </main>
+      <footer className="footer">
+        <div className="container">
+          <p>&copy; 2024 Blog Platform. All rights reserved.</p>
+        </div>
+      </footer>
+    </div>
+  )
+}
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Общий макет приложения с навигацией, шапкой и футером.
+  Показывает разные элементы меню в зависимости от статуса авторизации.
+  Отображает бейдж роли (ADMIN/USER) рядом с именем пользователя.
+
+8.3. frontend/src/pages/Home.tsx - Главная страница (фрагмент)
+───────────────────────────────────────────────────────────────────────────────
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { Link } from 'react-router-dom'
+import { postsApi, Post } from '../api/posts'
+import './Home.css'
+
+export default function Home() {
+  const [page, setPage] = useState(1)
+  const limit = 10
+
+  const { data: posts, isLoading, error } = useQuery({
+    queryKey: ['posts', page],
+    queryFn: () => postsApi.getAll({ skip: (page - 1) * limit, limit }),
+  })
+
+  if (isLoading) return <div>Загрузка...</div>
+  if (error) return <div>Ошибка загрузки постов</div>
+
+  return (
+    <div className="home">
+      <h1>Последние посты</h1>
+      {posts && posts.length === 0 ? (
+        <p>Пока нет постов</p>
+      ) : (
+        <div className="posts-list">
+          {posts?.map((post) => (
+            <PostCard key={post.id} post={post} />
+          ))}
+        </div>
+      )}
+      <div className="pagination">
+        <button onClick={() => setPage((p) => Math.max(1, p - 1))} disabled={page === 1}>
+          Назад
+        </button>
+        <span>Страница {page}</span>
+        <button onClick={() => setPage((p) => p + 1)} disabled={!posts || posts.length < limit}>
+          Вперед
+        </button>
+      </div>
+    </div>
+  )
+}
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Использует React Query для загрузки постов с пагинацией.
+  Отображает список постов и кнопки навигации по страницам.
+
+8.4. frontend/src/pages/Admin.tsx - Админ-панель (фрагмент)
+───────────────────────────────────────────────────────────────────────────────
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { adminApi, AdminUser, AdminPost, AdminComment, AdminRating, AdminFavorite, AdminStats } from '../api/admin'
+import './Admin.css'
+
+type TabType = 'users' | 'posts' | 'comments' | 'ratings' | 'favorites' | 'stats'
+
+export default function Admin() {
+  const [activeTab, setActiveTab] = useState<TabType>('users')
+
+  const { data: users, isLoading: usersLoading, error: usersError } = useQuery({
+    queryKey: ['admin', 'users'],
+    queryFn: adminApi.getUsers,
+    enabled: activeTab === 'users',
+  })
+
+  // ... аналогично для posts, comments, ratings, favorites, stats
+
+  return (
+    <div className="admin-page">
+      <h1>Админ-панель: Просмотр базы данных</h1>
+      <div className="admin-tabs">
+        <button className={activeTab === 'users' ? 'active' : ''} onClick={() => setActiveTab('users')}>
+          Пользователи ({users?.length || 0})
+        </button>
+        {/* ... другие вкладки */}
+      </div>
+      <div className="admin-content">
+        {activeTab === 'users' && users && users.length > 0 && (
+          <table className="admin-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Имя пользователя</th>
+                <th>Email</th>
+                <th>Пароль</th>
+                <th>Роль</th>
+                <th>Создан</th>
+              </tr>
+            </thead>
+            <tbody>
+              {users.map((user) => (
+                <tr key={user.id}>
+                  <td>{user.id}</td>
+                  <td>{user.username}</td>
+                  <td>{user.email}</td>
+                  <td className="password-cell">{user.password}</td>
+                  <td>{user.role}</td>
+                  <td>{user.created_at ? new Date(user.created_at).toLocaleString('ru-RU') : '-'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  )
+}
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Админ-панель с вкладками для просмотра всех данных БД:
+  пользователи (с паролями), посты, комментарии, оценки, избранное, статистика.
+  Использует React Query для загрузки данных по требованию.
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЭТАП 9: ЗАВИСИМОСТИ И КОНФИГУРАЦИЯ
+═══════════════════════════════════════════════════════════════════════════════
+
+9.1. requirements.txt - Python зависимости
+───────────────────────────────────────────────────────────────────────────────
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+jinja2==3.1.2
+python-multipart==0.0.6
+sqlalchemy==2.0.23
+psycopg2-binary==2.9.9
+alembic==1.12.1
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+python-dotenv==1.0.0
+redis==5.0.1
+pydantic==2.5.0
+pydantic-settings==2.1.0
+email-validator>=2.1.1
+pytest==7.4.3
+pytest-asyncio==0.21.1
+httpx==0.25.2
+
+───────────────────────────────────────────────────────────────────────────────
+  Описание: Основные зависимости:
+  - FastAPI: веб-фреймворк
+  - SQLAlchemy: ORM для работы с БД
+  - Alembic: миграции БД
+  - Redis: кэширование
+  - Pydantic: валидация данных
+  - pytest: тестирование
+
+═══════════════════════════════════════════════════════════════════════════════
+  ОСОБЕННОСТИ РЕАЛИЗАЦИИ
+═══════════════════════════════════════════════════════════════════════════════
+
+1. УПРОЩЕННАЯ БЕЗОПАСНОСТЬ (для лабораторной работы):
+   - Пароли хранятся в открытом виде (без хеширования)
+   - Токены представляют собой просто user_id
+   - Аутентификация через заголовок X-User-Id
+   В продакшене необходимо использовать bcrypt и полноценные JWT.
+
+2. РОЛЕВАЯ СИСТЕМА:
+   - user: может редактировать только свои посты/комментарии
+   - admin: может редактировать любые посты/комментарии
+   Проверка прав реализована в сервисах и роутах.
+
+3. КЭШИРОВАНИЕ:
+   - Используется Redis для кэширования списков постов
+   - Время жизни кэша: 60 секунд
+   - Кэш инвалидируется при создании/обновлении/удалении постов
+
+4. ПАГИНАЦИЯ:
+   - Реализована на фронтенде и бэкенде
+   - Параметры: skip (пропуск) и limit (лимит записей)
+
+5. ПОИСК:
+   - Поиск по заголовку и содержимому постов
+   - Поиск пользователей по имени и email
+   - Реализован через SQL LIKE запросы
+
+6. АДМИН-ПАНЕЛЬ:
+   - Просмотр всех данных БД в табличном виде
+   - Отображение паролей в открытом виде (для лабораторной работы)
+   - Возможность изменения ролей пользователей через API
+
+═══════════════════════════════════════════════════════════════════════════════
+  СТРУКТУРА ПРОЕКТА
+═══════════════════════════════════════════════════════════════════════════════
+
+project/
+├── app/                          # Backend приложение
+│   ├── core/                    # Ядро приложения
+│   │   ├── config.py           # Настройки
+│   │   ├── dependencies.py     # FastAPI зависимости
+│   │   ├── security.py          # Безопасность (упрощенная)
+│   │   └── cache.py             # Кэширование Redis
+│   ├── database/                # Работа с БД
+│   │   ├── base.py             # Базовый класс и подключение
+│   │   └── models.py           # SQLAlchemy модели
+│   ├── models/                  # Pydantic модели (валидация)
+│   │   ├── user.py
+│   │   ├── post.py
+│   │   ├── comment.py
+│   │   └── ...
+│   ├── routes/                   # API роуты
+│   │   ├── auth.py              # Аутентификация
+│   │   ├── users.py             # Пользователи
+│   │   ├── posts.py             # Посты
+│   │   ├── comments.py          # Комментарии
+│   │   ├── ratings.py           # Оценки
+│   │   ├── favorites.py         # Избранное
+│   │   └── admin.py             # Админ-панель
+│   ├── services/                 # Бизнес-логика
+│   │   ├── user_service.py
+│   │   ├── post_service.py
+│   │   └── ...
+│   └── main.py                   # Точка входа FastAPI
+├── frontend/                     # Frontend приложение
+│   ├── src/
+│   │   ├── api/                 # API клиенты
+│   │   │   ├── client.ts        # Axios инстанс
+│   │   │   ├── auth.ts
+│   │   │   ├── posts.ts
+│   │   │   └── ...
+│   │   ├── components/          # React компоненты
+│   │   │   └── Layout.tsx
+│   │   ├── contexts/            # React Context
+│   │   │   └── AuthContext.tsx
+│   │   ├── pages/               # Страницы
+│   │   │   ├── Home.tsx
+│   │   │   ├── Login.tsx
+│   │   │   ├── Admin.tsx
+│   │   │   └── ...
+│   │   ├── App.tsx              # Главный компонент
+│   │   └── main.tsx             # Точка входа
+│   ├── package.json
+│   └── vite.config.ts
+├── alembic/                      # Миграции БД
+├── docker-compose.yml            # Оркестрация сервисов
+├── Dockerfile                     # Образ бэкенда
+├── requirements.txt              # Python зависимости
+└── start.sh                      # Скрипт запуска бэкенда
+
+═══════════════════════════════════════════════════════════════════════════════
+  ПОРЯДОК СОЗДАНИЯ ПРОЕКТА (ХРОНОЛОГИЯ)
+═══════════════════════════════════════════════════════════════════════════════
+
+1. Создание структуры проекта и Docker конфигурации
+   - docker-compose.yml
+   - Dockerfile (backend)
+   - frontend/Dockerfile
+   - start.sh
+
+2. Настройка базы данных
+   - app/database/base.py (подключение к PostgreSQL)
+   - app/database/models.py (SQLAlchemy модели)
+   - alembic.ini и миграции
+
+3. Создание ядра приложения
+   - app/core/config.py (настройки)
+   - app/core/security.py (безопасность)
+   - app/core/dependencies.py (FastAPI зависимости)
+   - app/core/cache.py (Redis кэширование)
+
+4. Реализация бизнес-логики
+   - app/services/user_service.py
+   - app/services/post_service.py
+   - app/services/comment_service.py
+   - app/services/rating_service.py
+   - app/services/favorite_service.py
+
+5. Создание API роутов
+   - app/routes/auth.py
+   - app/routes/users.py
+   - app/routes/posts.py
+   - app/routes/comments.py
+   - app/routes/ratings.py
+   - app/routes/favorites.py
+   - app/routes/admin.py
+
+6. Настройка FastAPI приложения
+   - app/main.py (главный файл)
+
+7. Создание фронтенда
+   - frontend/package.json
+   - frontend/vite.config.ts
+   - frontend/src/main.tsx
+   - frontend/src/App.tsx
+
+8. Реализация API клиентов
+   - frontend/src/api/client.ts
+   - frontend/src/api/auth.ts
+   - frontend/src/api/posts.ts
+   - frontend/src/api/users.ts
+   - frontend/src/api/admin.ts
+
+9. Создание контекста аутентификации
+   - frontend/src/contexts/AuthContext.tsx
+
+10. Реализация компонентов и страниц
+    - frontend/src/components/Layout.tsx
+    - frontend/src/pages/Home.tsx
+    - frontend/src/pages/Login.tsx
+    - frontend/src/pages/Register.tsx
+    - frontend/src/pages/CreatePost.tsx
+    - frontend/src/pages/PostDetail.tsx
+    - frontend/src/pages/Profile.tsx
+    - frontend/src/pages/Search.tsx
+    - frontend/src/pages/Admin.tsx
+
+11. Добавление стилей (CSS файлы для каждого компонента)
+
+12. Тестирование и отладка
+
+═══════════════════════════════════════════════════════════════════════════════
+  КЛЮЧЕВЫЕ ТЕХНОЛОГИИ
+═══════════════════════════════════════════════════════════════════════════════
+
+Backend:
+- Python 3.11
+- FastAPI 0.104.1
+- SQLAlchemy 2.0.23
+- PostgreSQL 15
+- Redis 7
+- Alembic (миграции)
+- Pydantic (валидация)
+
+Frontend:
+- React 18.2.0
+- TypeScript 5.3.3
+- Vite 5.0.8
+- React Router 6.20.0
+- Axios 1.6.2
+- React Query 5.12.2
+
+Инфраструктура:
+- Docker & Docker Compose
+- Nginx (через Vite proxy)
+
+═══════════════════════════════════════════════════════════════════════════════
+  ЗАКЛЮЧЕНИЕ
+═══════════════════════════════════════════════════════════════════════════════
+
+Проект представляет собой полнофункциональную платформу для ведения блога
+с разделением на backend (FastAPI) и frontend (React). Реализована система
+ролей, CRUD операции для постов и комментариев, система оценок и избранного.
+Для лабораторной работы использована упрощенная система безопасности.
+Проект полностью контейнеризирован через Docker Compose.
+
+═══════════════════════════════════════════════════════════════════════════════
+

@@ -1,0 +1,53 @@
+.profile {
+  max-width: 1000px;
+  margin: 0 auto;
+}
+
+.profile h1 {
+  margin-bottom: 30px;
+}
+
+.profile-content {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 30px;
+}
+
+.profile-form,
+.favorites-section {
+  background: white;
+  padding: 30px;
+  border-radius: 8px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+}
+
+.profile-form h2,
+.favorites-section h2 {
+  margin-bottom: 20px;
+}
+
+.favorites-section ul {
+  list-style: none;
+  padding: 0;
+}
+
+.favorites-section li {
+  padding: 10px;
+  border-bottom: 1px solid #eee;
+}
+
+.favorites-section a {
+  color: #007bff;
+  text-decoration: none;
+}
+
+.favorites-section a:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 768px) {
+  .profile-content {
+    grid-template-columns: 1fr;
+  }
+}
+
